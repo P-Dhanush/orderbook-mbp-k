@@ -1,0 +1,440 @@
+Architecture (what you’ll ship) 
+Threads 
+● Producer (Replayer): parses CSV → pushes events into SPSC ring. 
+● Consumer (Book): pops events and applies to the book (hot path, NO locks). 
+● (Optional) Publisher: don’t add another thread—have the book thread emit periodic 
+Top-K snapshots (keeps hot path lock-free). 
+Data 
+● Integer ticks for price (int64_t). 
+● Per-price FIFO with intrusive linked list backed by a fixed-block pool allocator 
+(O(1) add/cancel; no malloc in hot path). 
+● Aggregates (qty, count) per price level as single source of truth. 
+● Top-K derived incrementally or by fast bounded iteration (map rbegin/begin). 
+Pipelines 
+● Replay file → SPSC → Book.apply(batch) → periodic snapshots + metrics. 
+File layout 
+orderbook/ 
+include/ 
+types.hpp 
+level_queue.hpp      
+spsc.hpp             
+order_book.hpp 
+src/ 
+order_book.cpp 
+replayer.cpp 
+bench.cpp            
+// intrusive FIFO + pool 
+// lock-free ring (SPSC) 
+// latency/throughput & memory approx 
+tests.cpp 
+data/ 
+sample_feed.csv 
+README.md 
+Build: 
+g++ -O3 -march=native -flto -DNDEBUG -std=c++20 -pthread src/*.cpp -Iinclude -o obook 
+15-Hour Plan (granular steps) 
+Hour 0–1: Core types + integer ticks 
+● types.hpp 
+○ enum class Side { BUY, SELL }; 
+○ struct Event { uint64_t ts; uint64_t seq; char type; 
+uint64_t id; Side side; int64_t px; int size; }; 
+○ All prices in ticks (e.g., paise). 
+Acceptance: compiles; simple Event pretty-printer. 
+Hour 1–3: Intrusive per-price FIFO + Pool allocator 
+Implement a tiny fixed-block pool and a LevelQueue: 
+● level_queue.hpp (simplified) 
+#pragma once 
+#include <cstdint> 
+#include <vector> 
+#include <cassert> 
+struct QNode { 
+    uint64_t id; 
+    QNode* prev{nullptr}; 
+    QNode* next{nullptr}; 
+}; 
+ 
+class NodePool { 
+public: 
+    explicit NodePool(size_t cap) { 
+        nodes_.resize(cap); 
+        for (size_t i=0;i<cap;i++) free_.push_back(&nodes_[i]); 
+    } 
+    QNode* alloc(uint64_t id) { 
+        assert(!free_.empty() && "Pool exhausted"); 
+        QNode* n = free_.back(); free_.pop_back(); 
+        n->id=id; n->prev=n->next=nullptr; return n; 
+    } 
+    void free(QNode* n) { free_.push_back(n); } 
+private: 
+    std::vector<QNode> nodes_; 
+    std::vector<QNode*> free_; 
+}; 
+ 
+struct LevelQueue { 
+    QNode* head{nullptr}; 
+    QNode* tail{nullptr}; 
+    int cnt{0}; 
+ 
+    // push back 
+    QNode* push(NodePool& pool, uint64_t id) { 
+        QNode* n = pool.alloc(id); 
+        if (!tail) { head=tail=n; } 
+        else { tail->next=n; n->prev=tail; tail=n; } 
+        cnt++; return n; 
+    } 
+    // erase arbitrary node in O(1) 
+    void erase(NodePool& pool, QNode* n) { 
+        if (n->prev) n->prev->next = n->next; else head = n->next; 
+        if (n->next) n->next->prev = n->prev; else tail = n->prev; 
+        cnt--; pool.free(n); 
+    } 
+    // pop front (simulate queue consumption) 
+uint64_t pop_front(NodePool& pool) { 
+assert(head); 
+uint64_t id=head->id; erase(pool, head); return id; 
+} 
+bool empty() const { return head==nullptr; } 
+}; 
+● In your Order, store a pointer to its node for O(1) cancel: 
+○ QNode* node{nullptr}; 
+○ int64_t px; int size; Side side; 
+Acceptance: Unit test: push 3 ids, erase middle, FIFO preserved. 
+Hour 3–5: Single-thread OrderBook (no mutex), O(1) 
+ops 
+● Use: 
+○ std::unordered_map<uint64_t, Order> orders; 
+○ std::map<int64_t, LevelQueue> bids, asks; 
+○ std::map<int64_t, Agg> bidAgg, askAgg; 
+○ One NodePool pool(capacity) sized to expected peak orders. 
+● order_book.hpp/.cpp 
+○ addOrder(Event e): 
+■ create Order, append id to LevelQueue (get QNode*), set 
+order.node. 
+■ update Agg (+qty, +cnt). 
+○ cancel(id): 
+■ find order; levels[px].erase(pool, order.node); update Agg 
+(-size, -1); erase empty level maps. 
+○ modify(id, new_size): 
+■ delta to Agg.qty; if size <= 0 → cancel path. 
+○ trade(id, fill): 
+■ reduce size, Agg.qty -= used; if zero → cancel path. 
+○ bestBid/bestAsk: bidAgg.rbegin()->first, 
+askAgg.begin()->first. 
+○ topBidsK/topAsksK(K): bounded iterate K from respective maps. 
+Note: Aggregates are single source of truth. Level FIFO is only for order 
+identity/queue. Never rescan to compute totals in hot path. 
+Acceptance: micro test: A/A/A/M/T/C effects match expectations, best prices correct. 
+Hour 5–6: Invariants + sanity tests (dev only) 
+● check_invariants() (run every N events in tests): 
+○ if both sides exist → bestBid < bestAsk 
+○ no negative qty/cnt 
+○ Mirror sums in dev build: sum node sizes at each level equals Agg.qty, 
+node count equals Agg.cnt 
+● tests.cpp: 
+○ deterministic sequences 
+○ fuzz-lite: random A/M/C/T with a naive mirror to assert totals and best side. 
+Acceptance: ./obook --run-tests passes. 
+Hour 6–7: SPSC ring buffer (lock-free) 
+● spsc.hpp (cache-friendly, wrap-around indices): 
+ 
+#pragma once 
+#include <atomic> 
+#include <cstddef> 
+#include <array> 
+ 
+template <typename T, size_t N> 
+class SPSC { 
+    static_assert((N & (N-1)) == 0, "N must be power of 2"); 
+public: 
+    bool push(const T& v) { 
+        size_t w = w_.load(std::memory_order_relaxed); 
+        size_t next = (w+1)&mask_; 
+        if (next == r_.load(std::memory_order_acquire)) return 
+false; // full 
+        buf_[w] = v; 
+        w_.store(next, std::memory_order_release); 
+        return true; 
+    } 
+    bool pop(T& out) { 
+        size_t r = r_.load(std::memory_order_relaxed); 
+        if (r == w_.load(std::memory_order_acquire)) return false; 
+// empty 
+        out = buf_[r]; 
+        r_.store((r+1)&mask_, std::memory_order_release); 
+        return true; 
+    } 
+private: 
+    static constexpr size_t mask_ = N-1; 
+    alignas(64) std::array<T,N> buf_{}; 
+    alignas(64) std::atomic<size_t> w_{0}; 
+    alignas(64) std::atomic<size_t> r_{0}; 
+}; 
+ 
+Acceptance: simple producer/consumer ping test at a few million events/sec. 
+ 
+Hour 7–8.5: Event replay (Producer) + Book loop 
+(Consumer) 
+● CSV format (document in README): 
+ts,seq,type,id,side,price_ticks,size 
+1723795200000000000,1,A,1001,BUY,100250,500 
+...,2,M,1001,,100250,300 
+...,3,T,1001,,100250,200 
+...,4,C,1001,,, 
+● replayer.cpp: 
+○ open file; std::string line; manual parse for speed (find(',')). 
+○ For each line → fill Event; side only for Add. 
+○ Busy-wait on ring.push(ev) (or yield/_mm_pause()). 
+○ Track last_seq and count gaps; offer --allow-gaps. 
+● order_book.apply(Event&) hot path (no locks). 
+● Consumer loop: 
+○ batch pop up to e.g. 4096 events; time apply() slice. 
+○ every N events: snapshots / invariants (if DEV_CHECKS). 
+Acceptance: replayer stats: event counts by type; gaps detected; consumer processed all. 
+Hour 8.5–10: Benchmarks (latency, throughput, 
+memory) 
+● bench.cpp: 
+○ Warmup (10k events). 
+○ Record per-event apply latency on a sampled subset (e.g., 100k) using 
+steady_clock. 
+○ Report p50/p90/p99 (ns), events/sec overall. 
+● Memory/accounting: 
+○ Track live orders; compute sizeof(Order)+sizeof(QNode) as lower 
+bound. 
+○ Also report RSS delta between empty vs steady state (optional). 
+Targets (fine for CV): 
+● 1–3M events/sec single consumer 
+● p50 < 400 ns, p99 < 1.5 µs (STL map dominated) 
+Acceptance: one run prints the stats cleanly. 
+Hour 10–12: Queue Position (QP) & level fill simulation 
+● On Add, before updating Agg, set: 
+○ order.qp_entry = agg[px].qty; (qty ahead at that level) 
+● For fill estimation at price P (BUY or SELL side): 
+○ Keep cumulative traded at P over a moving window (e.g., last N ms or last N 
+events). 
+○ Estimated fill% for an order at entry: 
+min(1.0, traded_after_entry_at_P / (qp_entry + 
+order.size)) 
+● Implement simulate_level_fill(px, side, qty) operating on a shadow 
+copy of the level’s queue (cheap because it’s list of ids + sizes from orders). 
+Acceptance: log a few example orders and their estimated fill% after replay. 
+Hour 12–13: Top-K snapshots & CLI flags 
+● CLI flags: 
+○ --k 10 
+○ --snap-every 100000 (events) 
+○ --invariants-every 50000 (dev only) 
+● Snapshots: write snap_{seq}.json with top bids/asks {px, qty, cnt}. 
+Acceptance: a couple JSONs written; printbook human-readable. 
+Hour 13–14: README + tests + scripts 
+● Document: 
+○ How to build/run 
+○ CSV schema 
+○ Design choices (integer ticks, intrusive queue, SPSC) 
+○ Benchmark results table with your numbers 
+○ QP/fill explanation (1 short example) 
+● Add run_replay.sh, run_bench.sh, run_tests.sh. 
+Acceptance: README is copy-pasteable into your repo and CV bullets. 
+Hour 14–15: Allocator polish & triage 
+● Verify pool capacity never exhausts (assert; or grow by adding a second vector). 
+● Replace any remaining hot-path new/delete. 
+● If time remains: NBBO aggregator over two books (same API; just compute 
+best-of-two on both sides). 
+ 
+ 
+Key Drop-in Code (you can paste) 
+Order and aggregates 
+// types.hpp 
+struct Agg { long long qty{0}; int cnt{0}; }; 
+ 
+struct Order { 
+    uint64_t id; 
+    int64_t  px; 
+    int      size; 
+    Side     side; 
+    QNode*   node{nullptr}; 
+    long long qp_entry{0}; // queue position at entry (qty ahead) 
+}; 
+ 
+OrderBook (hot-path core) 
+// order_book.hpp (sketch) 
+class OrderBook { 
+public: 
+    explicit OrderBook(size_t pool_cap) : pool_(pool_cap) {} 
+ 
+    void add(const Event& e) { 
+        auto& levels = (e.side==Side::BUY)? bids_ : asks_; 
+        auto& agg    = (e.side==Side::BUY)? bidAgg_ : askAgg_; 
+ 
+        Order o; o.id=e.id; o.px=e.px; o.size=e.size; o.side=e.side; 
+        // Queue position at entry 
+        o.qp_entry = agg[e.px].qty; 
+ 
+        // Append to per-price queue 
+        QNode* n = levels[e.px].push(pool_, e.id); 
+        o.node = n; 
+ 
+        // Insert order & update aggregate 
+        orders_.emplace(e.id, std::move(o)); 
+        auto& a = agg[e.px]; a.qty += e.size; a.cnt += 1; 
+    } 
+ 
+    void cancel(uint64_t id) { 
+        auto it = orders_.find(id); if (it==orders_.end()) return; 
+        eraseOrder_(it); 
+    } 
+ 
+    void modify(uint64_t id, int new_size) { 
+        auto it = orders_.find(id); if (it==orders_.end()) return; 
+        Order& o = it->second; 
+        int delta = new_size - o.size; 
+        o.size = new_size; 
+        auto& agg = (o.side==Side::BUY)? bidAgg_ : askAgg_; 
+        agg[o.px].qty += delta; 
+        if (o.size <= 0) eraseOrder_(it); 
+    } 
+ 
+    void trade(uint64_t id, int fill) { 
+        auto it = orders_.find(id); if (it==orders_.end()) return; 
+        Order& o = it->second; 
+        int use = (fill < o.size) ? fill : o.size; 
+        auto& agg = (o.side==Side::BUY)? bidAgg_ : askAgg_; 
+        agg[o.px].qty -= use; 
+        o.size -= use; 
+        if (o.size <= 0) eraseOrder_(it); 
+    } 
+ 
+    std::optional<int64_t> bestBid() const { if (bidAgg_.empty()) 
+return std::nullopt; return std::prev(bidAgg_.end())->first; } 
+    std::optional<int64_t> bestAsk() const { if (askAgg_.empty()) 
+return std::nullopt; return askAgg_.begin()->first; } 
+ 
+    // K-depth views 
+    std::vector<std::tuple<int64_t,long long,int>> topBidsK(int K) 
+const { 
+        std::vector<std::tuple<int64_t,long long,int>> out; 
+out.reserve(K); 
+        for (auto it=bidAgg_.rbegin(); it!=bidAgg_.rend() && 
+(int)out.size()<K; ++it) 
+            out.emplace_back(it->first, it->second.qty, 
+it->second.cnt); 
+        return out; 
+    } 
+    std::vector<std::tuple<int64_t,long long,int>> topAsksK(int K) 
+const { 
+        std::vector<std::tuple<int64_t,long long,int>> out; 
+out.reserve(K); 
+        for (auto it=askAgg_.begin(); it!=askAgg_.end() && 
+(int)out.size()<K; ++it) 
+            out.emplace_back(it->first, it->second.qty, 
+it->second.cnt); 
+        return out; 
+    } 
+ 
+    bool check_invariants_dev() const; // implement as discussed 
+    size_t live_orders() const { return orders_.size(); } 
+ 
+private: 
+    void eraseOrder_(std::unordered_map<uint64_t,Order>::iterator 
+it) { 
+        Order& o = it->second; 
+        auto& levels = (o.side==Side::BUY)? bids_ : asks_; 
+        auto& agg    = (o.side==Side::BUY)? bidAgg_ : askAgg_; 
+ 
+        auto lvl = levels.find(o.px); 
+        if (lvl != levels.end()) { 
+            lvl->second.erase(pool_, o.node); 
+            if (lvl->second.empty()) levels.erase(lvl); 
+        } 
+        auto a = agg.find(o.px); 
+        if (a != agg.end()) { 
+            a->second.qty -= o.size; 
+            a->second.cnt -= 1; 
+            if (a->second.cnt == 0) agg.erase(a); 
+        } 
+        orders_.erase(it); 
+    } 
+ 
+    NodePool pool_; 
+    std::unordered_map<uint64_t, Order> orders_; 
+    std::map<int64_t, LevelQueue> bids_, asks_; 
+    std::map<int64_t, Agg> bidAgg_, askAgg_; 
+}; 
+ 
+Producer & Consumer loops (replayer + book) 
+// replayer.cpp (sketch) 
+#include <thread> 
+#include "spsc.hpp" 
+#include "order_book.hpp" 
+ 
+static bool parse_line(const std::string& s, Event& e); // implement 
+fast CSV parse 
+ 
+template<size_t N> 
+void run_replay(const std::string& path, SPSC<Event,N>& ring, 
+std::atomic<bool>& done) { 
+    std::ifstream fin(path); 
+    std::string line; getline(fin,line); // skip header 
+    uint64_t last_seq = 0; 
+    while (std::getline(fin, line)) { 
+        Event e{}; 
+        if (!parse_line(line, e)) continue; 
+        // gap detection 
+        if (e.seq != last_seq+1) {/* log gap */} 
+        last_seq = e.seq; 
+        while (!ring.push(e)) { /* backpressure: _mm_pause(); */ } 
+    } 
+    done.store(true, std::memory_order_release); 
+} 
+ 
+template<size_t N> 
+void run_book(SPSC<Event,N>& ring, OrderBook& ob, std::atomic<bool>& 
+done, 
+              int snapEvery, int K) { 
+    Event ev; 
+    uint64_t ctr=0; 
+    while (!done.load(std::memory_order_acquire) || ring.pop(ev)) { 
+        if (!ring.pop(ev)) { /* idle pause */ continue; } 
+        switch (ev.type) { 
+            case 'A': ob.add(ev); break; 
+            case 'M': ob.modify(ev.id, ev.size); break; 
+            case 'C': ob.cancel(ev.id); break; 
+            case 'T': ob.trade(ev.id, ev.size); break; 
+        } 
+        if (++ctr % snapEvery == 0) { 
+            (void)ob.topBidsK(K); (void)ob.topAsksK(K); // or write 
+JSON 
+        } 
+    } 
+} 
+ 
+ 
+Invariants & Tests (dev) 
+● Invariants (enable with #ifdef DEV_CHECKS): 
+ 
+○ bestBid < bestAsk (if both sides present) 
+ 
+○ no negative qty/cnt 
+ 
+○ per-level sum(orders at level) equals Agg.qty; node count equals 
+Agg.cnt 
+ 
+● Tests: 
+ 
+○ Deterministic micro sequences for A/M/C/T 
+ 
+○ Fuzz-lite generator (50k events, capped live orders) + invariant check every 
+1k events 
+ 
+ 
+Benchmarks (report these) 
+● Throughput: total events / wall time (consumer loop) 
+ 
+● Apply latency: sample 100k events, time apply() only 
+ 
+● Memory per order: sizeof(Order)+sizeof(QNode) lower bound; also RSS 
+delta (optional) 
+● CSV: mention dataset size (# events, # unique orders) 
+Triage if you slip 
+● Must keep: intrusive queue + pool, SPSC, replayer, invariants, benchmarks, Top-K. 
+● Can trim: fancy QP analytics → keep just qp_entry and a simple traded-at-level 
+counter. 
+● Defer: NBBO aggregator. 

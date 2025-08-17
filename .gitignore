@@ -1,0 +1,31 @@
+# CMake
+/build/
+/CMakeFiles/
+/CMakeCache.txt
+/compile_commands.json
+/cmake_install.cmake
+/Makefile
+/tasks.txt
+
+# Binaries & objects
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.log
+
+# IDE/editor
+.vscode/
+.idea/
+*.user
+
+# Generated benchmark data
+*_book.csv
+/benchmarks/*.csv
